@@ -16,7 +16,7 @@ export interface PresetMeta {
 
 export const PRESETS: PresetMeta[] = [
   { id: 'warmPad', label: 'פד חם', hint: 'רך, חם ונעים' },
-  { id: 'softKeys', label: 'קלידים רכים', hint: 'בהיר ורך como פסנתר חשמלי' },
+  { id: 'softKeys', label: 'קלידים רכים', hint: 'רך, בהיר ונעים' },
   { id: 'warmOrgan', label: 'אורגן חם', hint: 'מלא ועשיר' },
   { id: 'strings', label: 'מיתרים', hint: 'חלומי וגדול' },
 ];
