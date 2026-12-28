@@ -12,9 +12,13 @@ import {
   keyChords,
   mod12,
   parseChordList,
+  parseSongText,
   renderChordSymbol,
+  sheetToLyrics,
   type Accidental,
   type Chord,
+  type SheetChord,
+  type SheetLine,
 } from './music/chords';
 import type { Demo, SavedSong, Settings, Step, ToastMessage, UndoState } from './types';
 
@@ -25,6 +29,7 @@ const SONGS_KEY = 'chordpad.songs.v1';
 const DEFAULT_SETTINGS: Settings = {
   preset: 'warmPad',
   warmth: 0.6,
+  volume: 0.6,
   bass: false,
   voiceLeading: true,
   octave: 0,
@@ -40,6 +45,7 @@ const DEFAULT_DRAFT = {
   keyId: 'major-0',
   accidental: 'sharp' as Accidental,
   lyrics: '',
+  sheet: [] as SheetLine[],
 };
 
 type Draft = typeof DEFAULT_DRAFT;
@@ -73,12 +79,36 @@ function sanitizeChords(list: unknown): Chord[] {
   return list.map(sanitizeChord).filter((c): c is Chord => c !== null);
 }
 
+function sanitizeSheet(raw: unknown): SheetLine[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SheetLine[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const line = item as { chords?: unknown; lyric?: unknown };
+    const chords: SheetChord[] = [];
+    if (Array.isArray(line.chords)) {
+      for (const entry of line.chords) {
+        if (!entry || typeof entry !== 'object') continue;
+        const e = entry as { chord?: unknown; word?: unknown };
+        const chord = sanitizeChord(e.chord);
+        if (!chord) continue;
+        const word = typeof e.word === 'number' && Number.isFinite(e.word) ? Math.max(-1, Math.round(e.word)) : -1;
+        chords.push({ chord, word });
+      }
+    }
+    const lyric = typeof line.lyric === 'string' ? line.lyric : '';
+    if (lyric || chords.length) out.push({ chords, lyric });
+  }
+  return out.slice(0, 500);
+}
+
 function sanitizeSettings(raw: unknown): Settings {
   const s = (raw && typeof raw === 'object' ? raw : {}) as Partial<Settings>;
   const preset = PRESETS.some((p) => p.id === s.preset) ? (s.preset as Settings['preset']) : DEFAULT_SETTINGS.preset;
   return {
     preset,
     warmth: typeof s.warmth === 'number' ? Math.max(0, Math.min(1, s.warmth)) : DEFAULT_SETTINGS.warmth,
+    volume: typeof s.volume === 'number' ? Math.max(0, Math.min(1, s.volume)) : DEFAULT_SETTINGS.volume,
     bass: typeof s.bass === 'boolean' ? s.bass : DEFAULT_SETTINGS.bass,
     voiceLeading: typeof s.voiceLeading === 'boolean' ? s.voiceLeading : DEFAULT_SETTINGS.voiceLeading,
     octave: s.octave === -1 || s.octave === 0 || s.octave === 1 ? s.octave : DEFAULT_SETTINGS.octave,
@@ -90,6 +120,8 @@ function sanitizeSettings(raw: unknown): Settings {
 function loadDraft(): Draft {
   const raw = readJSON<Partial<Draft> | null>(DRAFT_KEY, null);
   if (!raw || typeof raw !== 'object') return DEFAULT_DRAFT;
+  const lyrics = typeof raw.lyrics === 'string' ? raw.lyrics : '';
+  const storedSheet = sanitizeSheet(raw.sheet);
   return {
     step: raw.step === 2 ? 2 : 1,
     chords: sanitizeChords(raw.chords),
@@ -97,7 +129,9 @@ function loadDraft(): Draft {
     settings: sanitizeSettings(raw.settings),
     keyId: typeof raw.keyId === 'string' && KEY_BY_ID[raw.keyId] ? raw.keyId : DEFAULT_DRAFT.keyId,
     accidental: raw.accidental === 'flat' ? 'flat' : 'sharp',
-    lyrics: typeof raw.lyrics === 'string' ? raw.lyrics : '',
+    lyrics,
+    // Older drafts have no sheet: rebuild a plain one from their lyrics.
+    sheet: storedSheet.length ? storedSheet : parseSongText(lyrics).sheet,
   };
 }
 
@@ -110,12 +144,15 @@ function loadSongs(): SavedSong[] {
     const s = item as Partial<SavedSong>;
     const chords = sanitizeChords(s.chords);
     if (!chords.length) continue;
+    const lyrics = typeof s.lyrics === 'string' ? s.lyrics : '';
+    const storedSheet = sanitizeSheet(s.sheet);
     out.push({
       id: typeof s.id === 'string' ? s.id : `${Date.now()}-${out.length}`,
       name: typeof s.name === 'string' && s.name ? s.name : 'השיר שלי',
       chords,
       transpose: typeof s.transpose === 'number' ? Math.max(-12, Math.min(12, Math.round(s.transpose))) : 0,
-      lyrics: typeof s.lyrics === 'string' ? s.lyrics : '',
+      lyrics,
+      sheet: storedSheet.length ? storedSheet : parseSongText(lyrics).sheet,
     });
   }
   return out.slice(0, 30);
@@ -132,6 +169,7 @@ export function App() {
   const [keyId, setKeyId] = useState(initial.keyId);
   const [accidental, setAccidental] = useState<Accidental>(initial.accidental);
   const [lyrics, setLyrics] = useState(initial.lyrics);
+  const [sheet, setSheet] = useState<SheetLine[]>(initial.sheet);
   const [hintDismissed, setHintDismissed] = useState<boolean>(() => readJSON<boolean>(HINT_KEY, false));
   const [savedSongs, setSavedSongs] = useState<SavedSong[]>(loadSongs);
 
@@ -176,13 +214,13 @@ export function App() {
 
   // ----- Auto-save draft and saved songs -----
   useEffect(() => {
-    const draft: Draft = { step, chords, transpose, settings, keyId, accidental, lyrics };
+    const draft: Draft = { step, chords, transpose, settings, keyId, accidental, lyrics, sheet };
     try {
       localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
     } catch {
       /* storage blocked or full: the app still works in memory */
     }
-  }, [step, chords, transpose, settings, keyId, accidental, lyrics]);
+  }, [step, chords, transpose, settings, keyId, accidental, lyrics, sheet]);
 
   useEffect(() => {
     try {
@@ -200,6 +238,10 @@ export function App() {
   useEffect(() => {
     synth.setWarmth(settings.warmth);
   }, [settings.warmth]);
+
+  useEffect(() => {
+    synth.setVolume(settings.volume);
+  }, [settings.volume]);
 
   useEffect(() => {
     synth.setMetronomeBpm(settings.bpm);
@@ -259,24 +301,36 @@ export function App() {
   }, [chords, offerUndo]);
 
   const addMany = useCallback(
-    (list: Chord[], message?: string, newLyrics?: string) => {
+    (list: Chord[], message?: string, newLyrics?: string, newSheet?: SheetLine[]) => {
       if (!list.length) return;
       setChords((prev) => [...prev, ...list]);
-      if (newLyrics !== undefined) setLyrics(newLyrics);
+      if (newLyrics !== undefined) {
+        setLyrics(newLyrics);
+        setSheet(newSheet ?? parseSongText(newLyrics).sheet);
+      }
       showToast(message ?? addedMessage(list.length));
     },
     [showToast],
   );
 
   const replaceMany = useCallback(
-    (list: Chord[], message?: string, newLyrics?: string) => {
+    (list: Chord[], message?: string, newLyrics?: string, newSheet?: SheetLine[]) => {
       if (!list.length) return;
       setChords(list);
-      if (newLyrics !== undefined) setLyrics(newLyrics);
+      if (newLyrics !== undefined) {
+        setLyrics(newLyrics);
+        setSheet(newSheet ?? parseSongText(newLyrics).sheet);
+      }
       showToast(message ?? addedMessage(list.length));
     },
     [showToast],
   );
+
+  // Typing in the lyrics box rebuilds the sheet, so inline [C] chords typed there also work.
+  const updateLyrics = useCallback((text: string) => {
+    setLyrics(text);
+    setSheet((prev) => (sheetToLyrics(prev) === text ? prev : parseSongText(text).sheet));
+  }, []);
 
   const addKeyChords = useCallback(() => {
     const key = KEY_BY_ID[keyId] ?? KEYS[0];
@@ -312,16 +366,19 @@ export function App() {
     [transpose, settings.octave, settings.bass],
   );
 
-  const goStep = useCallback((next: Step) => {
-    setStep((prev) => {
-      if (prev === next) return prev;
-      if (next === 1) {
-        synth.stop(0.2);
-        synth.stopPreviews();
-      }
-      return next;
-    });
-  }, []);
+  const goStep = useCallback(
+    (next: Step) => {
+      setStep((prev) => {
+        if (prev === next) return prev;
+        if (next === 1) {
+          synth.stop(0.2);
+          synth.stopPreviews();
+        }
+        return next;
+      });
+    },
+    [],
+  );
 
   const transposeBy = useCallback(
     (delta: number) => {
@@ -361,11 +418,12 @@ export function App() {
         chords,
         transpose,
         lyrics,
+        sheet,
       };
       setSavedSongs((prev) => [song, ...prev].slice(0, 30));
       showToast('השיר נשמר');
     },
-    [chords, transpose, lyrics, showToast],
+    [chords, transpose, lyrics, sheet, showToast],
   );
 
   const loadSong = useCallback(
@@ -373,6 +431,7 @@ export function App() {
       setChords(song.chords);
       setTranspose(song.transpose);
       setLyrics(song.lyrics);
+      setSheet(song.sheet.length ? song.sheet : parseSongText(song.lyrics).sheet);
       showToast('השיר נטען');
     },
     [showToast],
@@ -430,11 +489,12 @@ export function App() {
             transpose={transpose}
             settings={settings}
             lyrics={lyrics}
+            sheet={sheet}
             hintDismissed={hintDismissed}
             onDismissHint={dismissHint}
             onTranspose={transposeBy}
             onUpdateSettings={updateSettings}
-            onUpdateLyrics={setLyrics}
+            onUpdateLyrics={updateLyrics}
             onEdit={() => goStep(1)}
             onStartDemo={startDemo}
             onGoLibrary={() => goStep(1)}
