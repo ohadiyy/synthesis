@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { PRESETS, synth, type PresetId } from '../audio/synthEngine';
-import { chordNotes, displaySymbol, kindOf, qualityLabel, type Chord } from '../music/chords';
+import {
+  chordNotes,
+  displaySymbol,
+  kindOf,
+  qualityLabel,
+  type Chord,
+  type SheetChord,
+  type SheetLine,
+} from '../music/chords';
 import { DEMOS } from '../music/songs';
 import type { Demo, Settings } from '../types';
 
@@ -9,6 +17,7 @@ interface PerformanceScreenProps {
   transpose: number;
   settings: Settings;
   lyrics: string;
+  sheet: SheetLine[];
   hintDismissed: boolean;
   onDismissHint: () => void;
   onTranspose: (delta: number) => void;
@@ -50,11 +59,129 @@ function Switch({ checked, onChange, label, sub }: SwitchProps) {
   );
 }
 
+/** Identity of a chord for highlighting and for matching a lyric chord to its pad. */
+const chordKey = (c: Chord) => `${c.root}|${c.quality}|${c.bass ?? ''}|${c.flat ? 'b' : 's'}`;
+
+const LYRICS_VIEW_KEY = 'chordpad.lyricsView.v1';
+
+const readLyricsView = (): boolean => {
+  try {
+    return localStorage.getItem(LYRICS_VIEW_KEY) === 'true';
+  } catch {
+    return false;
+  }
+};
+
+interface SheetChordButtonProps {
+  chord: Chord;
+  transpose: number;
+  activeKey: string | null;
+  onPlay: (chord: Chord) => void;
+}
+
+function SheetChordButton({ chord, transpose, activeKey, onPlay }: SheetChordButtonProps) {
+  const sym = displaySymbol(chord, transpose);
+  const active = activeKey === chordKey(chord);
+  return (
+    <button
+      type="button"
+      className={`sheet-chord kind-${kindOf(chord)}${active ? ' active' : ''}`}
+      aria-pressed={active}
+      aria-label={`נגן אקורד ${sym}`}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        onPlay(chord);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onPlay(chord);
+        }
+      }}
+    >
+      <span className="chord-sym" dir="ltr">
+        {sym}
+      </span>
+    </button>
+  );
+}
+
+interface SheetViewProps {
+  sheet: SheetLine[];
+  transpose: number;
+  activeKey: string | null;
+  onPlay: (chord: Chord) => void;
+}
+
+/** Lyrics with a pressable chord above each word where the chord changes. */
+function SheetView({ sheet, transpose, activeKey, onPlay }: SheetViewProps) {
+  return (
+    <>
+      {sheet.map((line, li) => {
+        const words = line.lyric ? line.lyric.trim().split(/\s+/).filter(Boolean) : [];
+        if (!words.length) {
+          if (!line.chords.length) return <div key={li} className="sheet-gap" aria-hidden="true" />;
+          return (
+            <div key={li} className="sheet-chordrow">
+              {line.chords.map((sc, ci) => (
+                <SheetChordButton
+                  key={ci}
+                  chord={sc.chord}
+                  transpose={transpose}
+                  activeKey={activeKey}
+                  onPlay={onPlay}
+                />
+              ))}
+            </div>
+          );
+        }
+
+        const byWord: SheetChord[][] = words.map(() => []);
+        for (const sc of line.chords) {
+          const idx = Math.min(Math.max(sc.word, 0), words.length - 1);
+          byWord[idx].push(sc);
+        }
+
+        return (
+          <div key={li} className="sheet-line" dir="auto">
+            {words.map((word, wi) => (
+              <span key={wi} className="sheet-unit">
+                {byWord[wi].length > 0 && (
+                  <span className="sheet-chords">
+                    {byWord[wi].map((sc, ci) => (
+                      <SheetChordButton
+                        key={ci}
+                        chord={sc.chord}
+                        transpose={transpose}
+                        activeKey={activeKey}
+                        onPlay={onPlay}
+                      />
+                    ))}
+                  </span>
+                )}
+                <span className="sheet-word">{word}</span>
+              </span>
+            ))}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+interface Playing {
+  key: string;
+  chord: Chord;
+  /** Index of the pad that started the chord, or null when it was started from the lyric sheet. */
+  pad: number | null;
+}
+
 export function PerformanceScreen({
   chords,
   transpose,
   settings,
   lyrics,
+  sheet,
   hintDismissed,
   onDismissHint,
   onTranspose,
@@ -64,11 +191,14 @@ export function PerformanceScreen({
   onStartDemo,
   onGoLibrary,
 }: PerformanceScreenProps) {
-  const [active, setActive] = useState<number | null>(null);
+  const [playing, setPlaying] = useState<Playing | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const activeRef = useRef<number | null>(null);
+  const [lyricsOpen, setLyricsOpen] = useState<boolean>(readLyricsView);
+  const playingRef = useRef<Playing | null>(null);
   const prevUpper = useRef<number[] | null>(null);
   const hasChords = chords.length > 0;
+  const activeKey = playing?.key ?? null;
+  const volPct = Math.round(settings.volume * 100);
 
   // Stop sound when leaving the performance screen.
   useEffect(
@@ -82,10 +212,10 @@ export function PerformanceScreen({
   // A changed key/octave/voice-leading setting invalidates the sounding chord.
   useEffect(() => {
     prevUpper.current = null;
-    if (activeRef.current !== null) {
+    if (playingRef.current) {
       synth.stop(0.25);
-      activeRef.current = null;
-      setActive(null);
+      playingRef.current = null;
+      setPlaying(null);
     }
   }, [transpose, settings.octave, settings.voiceLeading]);
 
@@ -127,16 +257,16 @@ export function PerformanceScreen({
     };
   }, [hasChords]);
 
-  const togglePad = (index: number) => {
-    const chord = chords[index];
-    if (!chord) return;
+  /** Play a chord, or fade it out when it is already the sounding chord. */
+  const playFromChord = (chord: Chord, pad: number | null) => {
     synth.ensure();
+    const key = chordKey(chord);
 
-    // Tapping the sounding pad again fades it out.
-    if (activeRef.current === index) {
+    // Tapping the sounding chord again fades it out.
+    if (playingRef.current && playingRef.current.key === key) {
       synth.stop(0.32);
-      activeRef.current = null;
-      setActive(null);
+      playingRef.current = null;
+      setPlaying(null);
       return;
     }
 
@@ -150,26 +280,40 @@ export function PerformanceScreen({
     );
     prevUpper.current = upper;
     synth.playChord(all);
-    activeRef.current = index;
-    setActive(index);
+    const next: Playing = { key, chord, pad };
+    playingRef.current = next;
+    setPlaying(next);
+  };
+
+  const togglePad = (index: number) => {
+    const chord = chords[index];
+    if (!chord) return;
+    playFromChord(chord, index);
+  };
+
+  /** A chord tapped in the lyrics plays its pad when one exists, and highlights both. */
+  const playSheetChord = (chord: Chord) => {
+    const key = chordKey(chord);
+    const pad = chords.findIndex((c) => chordKey(c) === key);
+    playFromChord(chord, pad >= 0 ? pad : null);
   };
 
   const stopAll = () => {
     synth.stop(0.4);
-    activeRef.current = null;
+    playingRef.current = null;
     prevUpper.current = null;
-    setActive(null);
+    setPlaying(null);
   };
 
   const choosePreset = (id: PresetId) => {
     if (id === settings.preset) return;
     onUpdateSettings({ preset: id });
     synth.setPreset(id);
-    const current = activeRef.current;
-    if (current !== null && chords[current]) {
+    const current = playingRef.current;
+    if (current) {
       synth.ensure();
       const { all, upper } = chordNotes(
-        chords[current],
+        current.chord,
         transpose,
         settings.octave,
         settings.bass,
@@ -181,7 +325,20 @@ export function PerformanceScreen({
     }
   };
 
+  const toggleLyrics = () => {
+    setLyricsOpen((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem(LYRICS_VIEW_KEY, String(next));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  };
+
   const transposeLabel = transpose > 0 ? `+${transpose}` : String(transpose);
+  const sheetHasChords = sheet.some((line) => line.chords.length > 0);
 
   return (
     <div className="perf">
@@ -214,40 +371,66 @@ export function PerformanceScreen({
             </div>
           )}
 
-          <div className="pads-wrap">
-            <div className="pads" data-count={chords.length}>
-              {chords.map((chord, i) => {
-                const kind = kindOf(chord);
-                const isActive = active === i;
-                return (
-                  <button
-                    key={`${chord.symbol}|${chord.quality}|${chord.bass ?? ''}|${i}`}
-                    type="button"
-                    className={`pad kind-${kind}${isActive ? ' active' : ''}`}
-                    aria-pressed={isActive}
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      togglePad(i);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
+          <div className={`stage${lyricsOpen ? ' with-lyrics' : ''}`}>
+            <div className="pads-wrap">
+              <div className="pads" data-count={chords.length}>
+                {chords.map((chord, i) => {
+                  const kind = kindOf(chord);
+                  const isActive = activeKey === chordKey(chord);
+                  return (
+                    <button
+                      key={`${chord.symbol}|${chord.quality}|${chord.bass ?? ''}|${i}`}
+                      type="button"
+                      className={`pad kind-${kind}${isActive ? ' active' : ''}`}
+                      aria-pressed={isActive}
+                      onPointerDown={(e) => {
                         e.preventDefault();
                         togglePad(i);
-                      }
-                    }}
-                    aria-label={`נגן אקורד ${displaySymbol(chord, transpose)}`}
-                  >
-                    <span className="pad-index" aria-hidden="true">
-                      {i + 1}
-                    </span>
-                    <span className="pad-name chord-sym" dir="ltr">
-                      {displaySymbol(chord, transpose)}
-                    </span>
-                    <span className="pad-tag">{qualityLabel(chord)}</span>
-                  </button>
-                );
-              })}
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          togglePad(i);
+                        }
+                      }}
+                      aria-label={`נגן אקורד ${displaySymbol(chord, transpose)}`}
+                    >
+                      <span className="pad-index" aria-hidden="true">
+                        {i + 1}
+                      </span>
+                      <span className="pad-name chord-sym" dir="ltr">
+                        {displaySymbol(chord, transpose)}
+                      </span>
+                      <span className="pad-tag">{qualityLabel(chord)}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+
+            {lyricsOpen && (
+              <section className="lyrics-pane" aria-label="מילות השיר עם אקורדים">
+                <div className="lyrics-head">
+                  <h2>מילים ואקורדים</h2>
+                  {sheetHasChords && <span className="lyrics-hint">לחץ על אקורד כדי לנגן</span>}
+                </div>
+                <div className="lyrics-scroll">
+                  {sheet.length ? (
+                    <SheetView
+                      sheet={sheet}
+                      transpose={transpose}
+                      activeKey={activeKey}
+                      onPlay={playSheetChord}
+                    />
+                  ) : (
+                    <p className="lyrics-empty">
+                      אין עדיין מילים לשיר הזה. הדבק שיר שלם עם מילים ואקורדים בלחצן "הדבקה מהירה של שיר"
+                      במסך בחירת האקורדים, או הקלד מילים בלשונית "הגדרות / מילים".
+                    </p>
+                  )}
+                </div>
+              </section>
+            )}
           </div>
         </>
       )}
@@ -261,7 +444,7 @@ export function PerformanceScreen({
 
           <button
             type="button"
-            className={`btn stop-btn${active !== null ? ' live' : ''}`}
+            className={`btn stop-btn${playing ? ' live' : ''}`}
             onClick={stopAll}
             aria-label="עצור נגינה"
           >
@@ -310,6 +493,40 @@ export function PerformanceScreen({
 
           <button
             type="button"
+            className={`btn ghost lyrics-btn${lyricsOpen ? ' open' : ''}`}
+            onClick={toggleLyrics}
+            aria-expanded={lyricsOpen}
+            aria-pressed={lyricsOpen}
+            title="הצג את מילות השיר עם האקורדים מעליהן, לצד הכפתורים"
+          >
+            ♪ מילים
+          </button>
+
+          <div className="volume-group">
+            <span className="tg-label">עוצמה</span>
+            <div className="vol-controls">
+              <span className="vol-ico" aria-hidden="true">
+                🔊
+              </span>
+              <input
+                className="range vol-range"
+                dir="ltr"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={volPct}
+                onChange={(e) => onUpdateSettings({ volume: Number(e.target.value) / 100 })}
+                aria-label="עוצמת השמע"
+              />
+              <span className="vol-value chord-sym" dir="ltr" aria-live="polite">
+                {volPct}%
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
             className={`btn ghost settings-btn${drawerOpen ? ' open' : ''}`}
             onClick={() => setDrawerOpen((v) => !v)}
             aria-expanded={drawerOpen}
@@ -337,6 +554,28 @@ export function PerformanceScreen({
             </div>
 
             <div className="drawer-grid">
+              <div className="setting">
+                <label className="setting-label" htmlFor="volume">
+                  עוצמת שמע (ווליום)
+                </label>
+                <p className="setting-sub">גרור ימינה כדי להגביר. בקצה הימני הווליום חזק מאוד.</p>
+                <input
+                  id="volume"
+                  className="range"
+                  dir="ltr"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={volPct}
+                  onChange={(e) => onUpdateSettings({ volume: Number(e.target.value) / 100 })}
+                />
+                <div className="range-ends" aria-hidden="true">
+                  <span>שקט</span>
+                  <span>חזק מאוד</span>
+                </div>
+              </div>
+
               <div className="setting">
                 <label className="setting-label" htmlFor="warmth">
                   חום ורכות צליל
@@ -426,6 +665,10 @@ export function PerformanceScreen({
                 <label className="setting-label" htmlFor="lyrics">
                   מילים
                 </label>
+                <p className="setting-sub">
+                  מילים ואקורדים מההדבקה המהירה מוצגים במסך הנגינה בלחיצה על "מילים" בסרגל. אפשר גם
+                  להקליד כאן אקורד בתוך סוגריים לפני מילה, למשל ‎[C]יש לי חלום‎.
+                </p>
                 <textarea
                   id="lyrics"
                   className="lyrics-area"

@@ -155,41 +155,145 @@ export function parseChordList(items: string[]): Chord[] {
 
 const EDGE_JUNK = /^[\s|,.;:!?\-–—()"']+|[\s|,.;:!?\-–—()"']+$/g;
 
+export interface SheetChord {
+  chord: Chord;
+  /** Word index in the lyric line where the chord starts. -1 on a chord-only line. */
+  word: number;
+}
+
+export interface SheetLine {
+  /** Chords shown above this line, or as a chord row when the lyric is empty. */
+  chords: SheetChord[];
+  lyric: string;
+}
+
 export interface ParsedSong {
   chords: Chord[];
   lyrics: string;
+  /** Lyrics with every chord anchored to its word, ready to show on stage. */
+  sheet: SheetLine[];
+}
+
+interface ChordItem {
+  chord: Chord;
+  col: number;
+}
+
+interface WordSpan {
+  start: number;
+  end: number;
+}
+
+function wordSpans(text: string): WordSpan[] {
+  const out: WordSpan[] = [];
+  const re = /\S+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) out.push({ start: m.index, end: m.index + m[0].length });
+  return out;
+}
+
+/**
+ * Attach the chords of a chord-only line to the nearest word of the lyric line under it.
+ * Hebrew and Arabic lines read right-to-left, so their column axis is mirrored.
+ */
+function alignChordsToLyric(items: ChordItem[], lyric: string): SheetChord[] {
+  const words = wordSpans(lyric);
+  if (!words.length) return items.map((it) => ({ chord: it.chord, word: -1 }));
+  const rtl = /[\u0590-\u05FF\u0600-\u06FF]/.test(lyric);
+  const span = Math.max(1, ...items.map((it) => it.col));
+  return items.map((it) => {
+    // Visual position from the left edge of the chord line, 0..1.
+    const frac = it.col / span;
+    // The same position measured in the reading order of the lyric line.
+    const pos = rtl ? lyric.length * (1 - frac) : lyric.length * frac;
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      const dist = pos < w.start ? w.start - pos : pos > w.end ? pos - w.end : 0;
+      // On a tie prefer the later word: a chord in a gap belongs to the word that comes next.
+      if (dist <= bestDist + 1e-9) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    return { chord: it.chord, word: best };
+  });
+}
+
+const isBlankSheetLine = (line: SheetLine): boolean => !line.lyric && line.chords.length === 0;
+
+function tidySheet(lines: SheetLine[]): SheetLine[] {
+  const out: SheetLine[] = [];
+  for (const line of lines) {
+    if (isBlankSheetLine(line) && (!out.length || isBlankSheetLine(out[out.length - 1]))) continue;
+    out.push(line);
+  }
+  while (out.length && isBlankSheetLine(out[out.length - 1])) out.pop();
+  return out;
+}
+
+/** Plain lyrics text of a sheet (what the lyrics box shows). Chord-only rows add no text. */
+export function sheetToLyrics(sheet: SheetLine[]): string {
+  const out: string[] = [];
+  for (const line of sheet) {
+    if (!line.lyric && line.chords.length) continue;
+    out.push(line.lyric);
+  }
+  return out.join('\n').replace(/^\n+|\n+$/g, '');
 }
 
 /**
  * Forgiving importer for messy text copied from chord sites.
  * It understands chord-only lines, chords above lyrics, inline [C] chords,
  * bar characters "|", repeated chords and extra spaces.
+ * The sheet it returns keeps every chord anchored to the word it was written above.
  */
 export function parseSongText(text: string): ParsedSong {
-  const chords: Chord[] = [];
-  const lyricLines: string[] = [];
-  const lines = text.replace(/\r/g, '').split('\n');
+  const sheet: SheetLine[] = [];
+  let pending: ChordItem[] | null = null;
 
+  const flushChordOnly = () => {
+    if (!pending) return;
+    // One row of pressable chords that have no lyric line under them.
+    sheet.push({ chords: pending.map((it) => ({ chord: it.chord, word: -1 })), lyric: '' });
+    pending = null;
+  };
+
+  const lines = text.replace(/\r/g, '').split('\n');
   for (const rawLine of lines) {
     const prepared = rawLine
       .replace(/\[([^\]]{1,12})\]/g, (_full, inner: string) => ` {${inner.trim()}} `)
       .replace(/\|/g, ' ');
-    const tokens = prepared.trim().split(/\s+/).filter(Boolean);
-    if (!tokens.length) {
-      if (rawLine.trim()) lyricLines.push('');
+
+    const scanned: { tok: string; col: number }[] = [];
+    const tokenRe = /\S+/g;
+    let sm: RegExpExecArray | null;
+    while ((sm = tokenRe.exec(prepared))) scanned.push({ tok: sm[0], col: sm.index });
+
+    if (!scanned.length) {
+      flushChordOnly();
+      sheet.push({ chords: [], lyric: '' });
       continue;
     }
 
-    const parsed = tokens.map((tok) => {
+    const parsed = scanned.map(({ tok, col }) => {
       const explicit = tok.startsWith('{') && tok.endsWith('}');
       const clean = (explicit ? tok.slice(1, -1) : tok).replace(EDGE_JUNK, '');
       const chord = clean ? parseChordToken(clean) : null;
-      return { tok, explicit, clean, chord };
+      return { tok, col, explicit, clean, chord };
     });
 
     const chordTokens = parsed.filter((p) => p.chord !== null);
     if (!chordTokens.length) {
-      lyricLines.push(rawLine.replace(/\s+/g, ' ').trim());
+      // A plain lyric line. A chord-only line right before it sits above this line.
+      const lyric = rawLine.replace(/\s+/g, ' ').trim();
+      if (pending) {
+        sheet.push({ chords: alignChordsToLyric(pending, lyric), lyric });
+        pending = null;
+      } else {
+        sheet.push({ chords: [], lyric });
+      }
       continue;
     }
 
@@ -200,25 +304,40 @@ export function parseSongText(text: string): ParsedSong {
     );
     const pureChordLine = chordTokens.length === parsed.length || (chordTokens.length >= 2 && annotationOnly);
     if (pureChordLine) {
-      for (const p of chordTokens) chords.push(p.chord as Chord);
+      // Two chord lines in a row: the earlier one has no lyric under it.
+      flushChordOnly();
+      pending = chordTokens.map((p) => ({ chord: p.chord as Chord, col: p.col }));
       continue;
     }
 
     // Mixed line (chords + lyrics). Single letters are ignored unless written as [C].
-    const keptTokens = parsed.filter((p) => p.chord !== null && (p.explicit || p.clean.length > 1));
-    for (const p of keptTokens) chords.push(p.chord as Chord);
-
-    const keptSet = new Set(keptTokens.map((p) => p.tok));
-    const lyric = parsed
-      .filter((p) => !keptSet.has(p.tok))
-      .map((p) => p.tok)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (lyric) lyricLines.push(lyric);
+    flushChordOnly();
+    const kept = parsed.filter((p) => p.chord !== null && (p.explicit || p.clean.length > 1));
+    const keptSet = new Set(kept);
+    const wordTokens = parsed.filter((p) => !keptSet.has(p));
+    const lyric = wordTokens.map((p) => p.tok).join(' ').replace(/\s+/g, ' ').trim();
+    if (!lyric) {
+      for (const p of kept) sheet.push({ chords: [{ chord: p.chord as Chord, word: -1 }], lyric: '' });
+      continue;
+    }
+    // Each chord sticks to the word that follows it in reading order (or to the last word).
+    const anchors: SheetChord[] = kept.map((p) => {
+      let word = wordTokens.length - 1;
+      for (let i = 0; i < wordTokens.length; i++) {
+        if (wordTokens[i].col > p.col) {
+          word = i;
+          break;
+        }
+      }
+      return { chord: p.chord as Chord, word };
+    });
+    sheet.push({ chords: anchors, lyric });
   }
+  flushChordOnly();
 
-  return { chords, lyrics: lyricLines.join('\n').replace(/\n{3,}/g, '\n\n').trim() };
+  const tidy = tidySheet(sheet);
+  const chords = tidy.flatMap((line) => line.chords.map((sc) => sc.chord));
+  return { chords, lyrics: sheetToLyrics(tidy), sheet: tidy };
 }
 
 /** Remove duplicate chords (same root, quality and bass), keeping the first occurrence. */

@@ -15,6 +15,7 @@ import {
   parseSongText,
   type Accidental,
   type Chord,
+  type SheetLine,
 } from '../music/chords';
 import { DEMOS } from '../music/songs';
 import type { Demo, SavedSong } from '../types';
@@ -40,8 +41,8 @@ interface LibraryScreenProps {
   savedSongs: SavedSong[];
   onAddChord: (chord: Chord) => void;
   onRemoveAt: (index: number) => void;
-  onAddMany: (chords: Chord[], message?: string, lyrics?: string) => void;
-  onReplaceMany: (chords: Chord[], message?: string, lyrics?: string) => void;
+  onAddMany: (chords: Chord[], message?: string, lyrics?: string, sheet?: SheetLine[]) => void;
+  onReplaceMany: (chords: Chord[], message?: string, lyrics?: string, sheet?: SheetLine[]) => void;
   onClearAll: () => void;
   onPlay: () => void;
   onPreview: (chord: Chord) => void;
@@ -183,14 +184,14 @@ export function LibraryScreen({
 
   const importAppend = () => {
     if (!parsedList.length) return;
-    onAddMany(parsedList, undefined, parsed.lyrics || undefined);
+    onAddMany(parsedList, undefined, parsed.lyrics || undefined, parsed.lyrics ? parsed.sheet : undefined);
     setPasteOpen(false);
     setPasteText('');
   };
 
   const importReplace = () => {
     if (!parsedList.length) return;
-    onReplaceMany(parsedList, undefined, parsed.lyrics || undefined);
+    onReplaceMany(parsedList, undefined, parsed.lyrics || undefined, parsed.lyrics ? parsed.sheet : undefined);
     setPasteOpen(false);
     setPasteText('');
   };
@@ -538,7 +539,9 @@ export function LibraryScreen({
               )}
             </div>
             {parsed.lyrics.trim().length > 0 && (
-              <div className="lyrics-note">זוהו גם מילים · הן יישמרו בלשונית "הגדרות / מילים" במסך הנגינה.</div>
+              <div className="lyrics-note">
+                זוהו גם מילים · במסך הנגינה אפשר להציג אותן עם האקורדים מעליהן וללחוץ על כל אקורד.
+              </div>
             )}
             <label className="check-row">
               <input
