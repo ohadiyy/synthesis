@@ -3,7 +3,9 @@
  * 100% procedural Web Audio API: no samples, no network, no keys.
  *
  * Signal chain:
- *   voices -> low-pass "warmth" filter -> (dry + convolution reverb) -> compressor -> master gain
+ *   voices -> low-pass "warmth" filter -> (dry + convolution reverb) -> compressor -> master volume -> limiter
+ *
+ * The limiter after the volume knob keeps the very loud end clean instead of clipping.
  */
 
 export type PresetId = 'warmPad' | 'softKeys' | 'warmOrgan' | 'strings';
@@ -16,7 +18,7 @@ export interface PresetMeta {
 
 export const PRESETS: PresetMeta[] = [
   { id: 'warmPad', label: 'פד חם', hint: 'רך, חם ונעים' },
-  { id: 'softKeys', label: 'קלידים רכים', hint: 'רך, בהיר ונעים' },
+  { id: 'softKeys', label: 'קלידים רכים', hint: 'בהיר ורך כמו פסנתר חשמלי' },
   { id: 'warmOrgan', label: 'אורגן חם', hint: 'מלא ועשיר' },
   { id: 'strings', label: 'מיתרים', hint: 'חלומי וגדול' },
 ];
@@ -99,6 +101,8 @@ class SynthEngine {
 
   private preset: PresetId = 'warmPad';
   private warmth = 0.6;
+  /** 0 = silent, 1 = very loud */
+  private volume = 0.6;
 
   private current: LiveVoice | null = null;
   private previews = new Set<LiveVoice>();
@@ -158,7 +162,15 @@ class SynthEngine {
     comp.release.value = 0.25;
 
     const master = ctx.createGain();
-    master.gain.value = 0.82;
+    master.gain.value = this.volumeGain();
+
+    // Brick-wall-ish limiter: lets the volume go far above the old level without harsh clipping.
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -2;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.002;
+    limiter.release.value = 0.12;
 
     input.connect(filter);
     filter.connect(dry);
@@ -167,12 +179,27 @@ class SynthEngine {
     convolver.connect(wet);
     wet.connect(comp);
     comp.connect(master);
-    master.connect(ctx.destination);
+    master.connect(limiter);
+    limiter.connect(ctx.destination);
 
     this.input = input;
     this.filter = filter;
     this.master = master;
     this.applyWarmth();
+  }
+
+  /** Volume knob, 0 (silent) .. 1 (very loud). */
+  setVolume(value: number): void {
+    this.volume = Math.max(0, Math.min(1, value));
+    if (this.ctx && this.master) {
+      this.master.gain.setTargetAtTime(this.volumeGain(), this.ctx.currentTime, 0.03);
+    }
+  }
+
+  /** Quadratic curve: fine control at low volume, up to 3x gain at the top. */
+  private volumeGain(): number {
+    const v = Math.max(0, Math.min(1, this.volume));
+    return v * v * 3;
   }
 
   private warmthFreq(): number {
@@ -207,6 +234,8 @@ class SynthEngine {
     this.warmth = Math.max(0, Math.min(1, value));
     this.applyWarmth();
   }
+
+  // (volume API lives next to build() above)
 
   private applyWarmth(): void {
     if (this.ctx && this.filter) {
