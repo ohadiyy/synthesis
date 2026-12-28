@@ -1,10 +1,12 @@
-import type { Chord } from './music/chords';
+import type { Chord, SheetLine } from './music/chords';
 import type { PresetId } from './audio/synthEngine';
 
 export interface Settings {
   preset: PresetId;
   /** 0 = warm and soft, 1 = bright and clear */
   warmth: number;
+  /** 0 = silent, 1 = very loud */
+  volume: number;
   bass: boolean;
   voiceLeading: boolean;
   octave: number;
@@ -18,6 +20,7 @@ export interface SavedSong {
   chords: Chord[];
   transpose: number;
   lyrics: string;
+  sheet: SheetLine[];
 }
 
 export interface Demo {
